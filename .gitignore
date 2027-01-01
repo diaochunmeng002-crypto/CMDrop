@@ -1,0 +1,14 @@
+.build-env/
+.build-venv/
+.build-tools/
+.smoke-downloads/
+.auto-test-*/
+received-*/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+build/
+dist/
+*.spec
+*.log
