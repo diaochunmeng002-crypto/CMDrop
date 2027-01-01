@@ -17,6 +17,7 @@ if (Test-Path -LiteralPath $projectPython) {
     --onefile `
     --windowed `
     --name "CMDrop" `
+    --collect-all "tkinterdnd2" `
     "run.py"
 
 if ($LASTEXITCODE -ne 0) {

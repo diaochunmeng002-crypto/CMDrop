@@ -46,7 +46,7 @@ def _run_gui(args: argparse.Namespace) -> int:
     import tkinter as tk
     from tkinter import messagebox
 
-    from .app import CMDropApp
+    from .app import CMDropApp, create_root
     from .discovery import DiscoveryService
     from .local_registry import LocalInstanceRegistry
     from .paths import ensure_downloads_directory
@@ -100,7 +100,7 @@ def _run_gui(args: argparse.Namespace) -> int:
         local_peer_provider=registry.peer_ports,
         on_change=lambda peers: events.put(("peers", peers)),
     )
-    root = tk.Tk()
+    root = create_root()
 
     def close() -> None:
         discovery.stop()

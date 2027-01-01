@@ -9,7 +9,13 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
 from .discovery import DiscoveryService
-from .transfer import NodeIdentity, Peer, TransferResult, send_file
+from .transfer import NodeIdentity, Peer, TransferResult, send_file, send_folder
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+except ImportError:  # Drag and drop is optional; the buttons still work.
+    DND_FILES = None
+    TkinterDnD = None
 
 BG = "#0b1220"
 CARD = "#121c2e"
@@ -21,6 +27,12 @@ ACCENT = "#3b82f6"
 ACCENT_HOVER = "#2563eb"
 SUCCESS = "#34d399"
 ERROR = "#fb7185"
+
+
+def create_root() -> tk.Tk:
+    if TkinterDnD is not None:
+        return TkinterDnD.Tk()
+    return tk.Tk()
 
 
 def human_size(size: int) -> str:
@@ -55,6 +67,7 @@ class CMDropApp:
         self.peers: dict[str, Peer] = {}
         self.selected_node_id: str | None = None
         self.transfer_active = False
+        self.drop_hover_node_id: str | None = None
 
         self._configure_window()
         self._configure_styles()
@@ -246,8 +259,15 @@ class CMDropApp:
         self.tree.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         self.tree.tag_configure("online", foreground=SUCCESS)
+        self.tree.tag_configure("drop_target", background="#1d3b66", foreground="#ffffff")
         self.tree.bind("<<TreeviewSelect>>", self._on_selection)
         self.tree.bind("<Double-1>", self._on_double_click)
+        if DND_FILES is not None:
+            self.tree.drop_target_register(DND_FILES)
+            self.tree.dnd_bind("<<DropEnter>>", self._on_drop_position)
+            self.tree.dnd_bind("<<DropPosition>>", self._on_drop_position)
+            self.tree.dnd_bind("<<DropLeave>>", self._on_drop_leave)
+            self.tree.dnd_bind("<<Drop>>", self._on_drop)
 
         self.empty_hint = tk.Label(
             tree_frame,
@@ -284,16 +304,36 @@ class CMDropApp:
         self.status_label.pack(anchor="w")
         self.detail_label = tk.Label(
             status_text,
-            text="单击设备后选择文件；接收端无需确认，自动保存到 Downloads。",
+            text="选择文件或文件夹；也可以直接把文件、文件夹拖到具体设备上。",
             bg=CARD,
             fg=MUTED,
             font=("Microsoft YaHei UI", 9),
             anchor="w",
         )
         self.detail_label.pack(anchor="w", pady=(4, 0))
+        actions = tk.Frame(status_row, bg=CARD)
+        actions.pack(side="right", padx=(18, 0))
+        self.folder_button = tk.Button(
+            actions,
+            text="选择文件夹",
+            command=self._choose_folder,
+            state="disabled",
+            bg=CARD_ALT,
+            fg="#ffffff",
+            disabledforeground="#94a3b8",
+            activebackground=ACCENT_HOVER,
+            activeforeground="#ffffff",
+            relief="flat",
+            bd=0,
+            padx=14,
+            pady=11,
+            cursor="hand2",
+            font=("Microsoft YaHei UI", 9, "bold"),
+        )
+        self.folder_button.pack(side="left", padx=(0, 8))
         self.send_button = tk.Button(
-            status_row,
-            text="选择文件并发送",
+            actions,
+            text="选择文件",
             command=self._choose_file,
             state="disabled",
             bg=CARD_ALT,
@@ -303,12 +343,12 @@ class CMDropApp:
             activeforeground="#ffffff",
             relief="flat",
             bd=0,
-            padx=20,
+            padx=16,
             pady=11,
             cursor="hand2",
-            font=("Microsoft YaHei UI", 10, "bold"),
+            font=("Microsoft YaHei UI", 9, "bold"),
         )
-        self.send_button.pack(side="right", padx=(18, 0))
+        self.send_button.pack(side="left")
         self.progress = ttk.Progressbar(
             transfer_card,
             mode="determinate",
@@ -318,7 +358,7 @@ class CMDropApp:
         self.progress.pack(fill="x", pady=(14, 0))
         tk.Label(
             outer,
-            text="仅在信任的局域网内使用  ·  接收端会自动保存文件，无需确认",
+            text="仅在信任的局域网内使用  ·  接收端会自动保存文件或解压文件夹，无需确认",
             bg=BG,
             fg="#64748b",
             font=("Microsoft YaHei UI", 8),
@@ -327,6 +367,11 @@ class CMDropApp:
     def _set_send_enabled(self) -> None:
         enabled = bool(self.selected_node_id and self.selected_node_id in self.peers and not self.transfer_active)
         self.send_button.configure(
+            state="normal" if enabled else "disabled",
+            bg=ACCENT if enabled else CARD_ALT,
+            cursor="hand2" if enabled else "arrow",
+        )
+        self.folder_button.configure(
             state="normal" if enabled else "disabled",
             bg=ACCENT if enabled else CARD_ALT,
             cursor="hand2" if enabled else "arrow",
@@ -344,7 +389,9 @@ class CMDropApp:
         if self.selected_node_id in self.peers and not self.transfer_active:
             peer = self.peers[self.selected_node_id]
             self.status_label.configure(text=f"目标：{peer.name}", fg=TEXT)
-            self.detail_label.configure(text=f"{peer.host}:{peer.port} 已通过 HTTP 探测，可以接收文件。")
+            self.detail_label.configure(
+                text=f"{peer.host}:{peer.port} 已通过 HTTP 探测，可以接收文件或文件夹。"
+            )
 
     def _on_double_click(self, event: tk.Event) -> None:
         if self.tree.identify_row(event.y):
@@ -363,13 +410,91 @@ class CMDropApp:
         source = Path(selected)
         self._start_transfer(peer, source)
 
+    def _choose_folder(self) -> None:
+        if self.transfer_active or not self.selected_node_id:
+            return
+        peer = self.peers.get(self.selected_node_id)
+        if peer is None:
+            self._on_selection()
+            return
+        selected = filedialog.askdirectory(title=f"选择要发送给 {peer.name} 的文件夹")
+        if not selected:
+            return
+        self._start_transfer(peer, Path(selected))
+
+    def _on_drop_position(self, event: object) -> str:
+        if self.transfer_active:
+            return getattr(event, "action", "copy")
+        row = self._drop_row(event)
+        if row not in self.peers:
+            self._clear_drop_highlight()
+            return getattr(event, "action", "copy")
+        if row != self.drop_hover_node_id:
+            self._clear_drop_highlight()
+            self.drop_hover_node_id = row
+            self.tree.item(row, tags=("online", "drop_target"))
+        peer = self.peers[row]
+        self.detail_label.configure(text=f"松开鼠标，立即发送到 {peer.name}。")
+        return getattr(event, "action", "copy")
+
+    def _on_drop_leave(self, event: object) -> str:
+        self._clear_drop_highlight()
+        return getattr(event, "action", "copy")
+
+    def _on_drop(self, event: object) -> str:
+        action = getattr(event, "action", "copy")
+        row = self._drop_row(event)
+        self._clear_drop_highlight()
+        if self.transfer_active:
+            return action
+        peer = self.peers.get(row)
+        if peer is None:
+            self.status_label.configure(text="请拖到具体设备上", fg=ERROR)
+            self.detail_label.configure(text="松开位置没有对应的在线设备，未发送任何内容。")
+            return action
+        try:
+            paths = self.root.tk.splitlist(event.data)
+        except (AttributeError, tk.TclError):
+            paths = []
+        if len(paths) != 1:
+            messagebox.showwarning(
+                "一次发送一个项目",
+                "当前 PoC 一次只能发送一个文件或一个文件夹，请分开拖入。",
+                parent=self.root,
+            )
+            return action
+        source = Path(paths[0])
+        if not source.exists():
+            messagebox.showerror("无法发送", f"路径不存在：\n{source}", parent=self.root)
+            return action
+        self.selected_node_id = row
+        self.tree.selection_set(row)
+        self.tree.focus(row)
+        self._start_transfer(peer, source)
+        return action
+
+    def _drop_row(self, event: object) -> str:
+        y_root = getattr(event, "y_root", None)
+        if y_root is None:
+            return ""
+        return self.tree.identify_row(int(y_root) - self.tree.winfo_rooty())
+
+    def _clear_drop_highlight(self) -> None:
+        row = self.drop_hover_node_id
+        self.drop_hover_node_id = None
+        if row and self.tree.exists(row):
+            self.tree.item(row, tags=("online",))
+
     def _start_transfer(self, peer: Peer, source: Path) -> None:
         self.transfer_active = True
         self._set_send_enabled()
         self.refresh_button.configure(state="disabled")
         self.progress["value"] = 0
-        self.status_label.configure(text=f"正在发送 · {source.name}", fg=TEXT)
-        self.detail_label.configure(text=f"0%  ·  正在传送到 {peer.name}")
+        noun = "文件夹" if source.is_dir() else "文件"
+        self.status_label.configure(text=f"正在准备{noun} · {source.name}", fg=TEXT)
+        self.detail_label.configure(
+            text=f"正在打包文件夹…" if noun == "文件夹" else f"正在读取文件…"
+        )
 
         def worker() -> None:
             last_update = 0.0
@@ -381,7 +506,23 @@ class CMDropApp:
                     last_update = now
                     self.events.put(("progress", sent, total, peer.name))
 
-            result = send_file(peer.host, peer.port, source, on_progress=progress)
+            if source.is_dir():
+                def folder_progress(phase: str, sent: int, total: int) -> None:
+                    nonlocal last_update
+                    now = time.monotonic()
+                    if sent == total or now - last_update >= 0.05:
+                        last_update = now
+                        self.events.put(
+                            ("folder_progress", phase, sent, total, peer.name)
+                        )
+
+                result = send_folder(
+                    peer.host, peer.port, source, on_progress=folder_progress
+                )
+            else:
+                result = send_file(
+                    peer.host, peer.port, source, on_progress=progress
+                )
             self.events.put(("sent", peer, source, result))
 
         threading.Thread(target=worker, name="cmdrop-send", daemon=True).start()
@@ -400,6 +541,30 @@ class CMDropApp:
                     self.detail_label.configure(
                         text=f"{percent:.0f}%  ·  {human_size(sent)} / {human_size(total)}  →  {peer_name}"
                     )
+                elif kind == "folder_progress":
+                    _, phase, sent, total, peer_name = event
+                    percent = 100.0 if total == 0 else sent * 100.0 / total
+                    if phase == "packing":
+                        self.progress["value"] = percent
+                        self.status_label.configure(
+                            text=f"正在打包文件夹 · {percent:.0f}%", fg=TEXT
+                        )
+                        self.detail_label.configure(
+                            text=f"{human_size(sent)} / {human_size(total)}  ·  正在生成临时压缩包"
+                        )
+                    else:
+                        self.progress["value"] = percent
+                        self.status_label.configure(
+                            text=f"正在发送文件夹 · {percent:.0f}%", fg=TEXT
+                        )
+                        if sent >= total:
+                            self.detail_label.configure(
+                                text=f"上传完成，等待 {peer_name} 校验并解压…"
+                            )
+                        else:
+                            self.detail_label.configure(
+                                text=f"{human_size(sent)} / {human_size(total)}  →  {peer_name}"
+                            )
                 elif kind == "sent":
                     _, peer, source, result = event
                     self._finish_send(peer, source, result)
@@ -407,10 +572,16 @@ class CMDropApp:
                     result = event[1]
                     if not self.transfer_active:
                         self.progress["value"] = 100
-                        self.status_label.configure(text="已收到一个文件", fg=SUCCESS)
-                        self.detail_label.configure(
-                            text=f"{result.saved_as}  ·  {human_size(result.size)}  ·  已保存到 Downloads"
-                        )
+                        if result.kind == "folder":
+                            self.status_label.configure(text="已收到一个文件夹", fg=SUCCESS)
+                            self.detail_label.configure(
+                                text=f"{result.saved_as}  ·  {result.item_count} 个文件  ·  {human_size(result.size)}  ·  已解压到 Downloads"
+                            )
+                        else:
+                            self.status_label.configure(text="已收到一个文件", fg=SUCCESS)
+                            self.detail_label.configure(
+                                text=f"{result.saved_as}  ·  {human_size(result.size)}  ·  已保存到 Downloads"
+                            )
         except queue.Empty:
             pass
         try:
@@ -454,14 +625,24 @@ class CMDropApp:
         self._set_send_enabled()
         if result.ok:
             self.progress["value"] = 100
-            self.status_label.configure(text=f"发送成功 · {peer.name}", fg=SUCCESS)
+            noun = "文件夹" if result.kind == "folder" else "文件"
+            self.status_label.configure(text=f"{noun}发送成功 · {peer.name}", fg=SUCCESS)
             detail = f"{source.name}  ·  {human_size(result.size)}"
+            if result.kind == "folder":
+                detail += f"  ·  {result.item_count} 个文件"
             if result.saved_as != source.name:
                 detail += f"  ·  对方保存为 {result.saved_as}"
             self.detail_label.configure(text=detail)
+            action = "解压并保存为" if result.kind == "folder" else "保存为"
             messagebox.showinfo(
                 "发送成功",
-                f"文件已通过 HTTP 发送到 {peer.name}。\n\n对方保存为：{result.saved_as}\n大小：{human_size(result.size)}",
+                f"{noun}已通过 HTTP 发送到 {peer.name}。\n\n对方{action}：{result.saved_as}\n"
+                f"大小：{human_size(result.size)}"
+                + (
+                    f"\n文件数：{result.item_count}"
+                    if result.kind == "folder"
+                    else ""
+                ),
                 parent=self.root,
             )
         else:
@@ -469,7 +650,7 @@ class CMDropApp:
             self.detail_label.configure(text=result.message)
             messagebox.showerror(
                 "发送失败",
-                f"文件未能发送到 {peer.name}。\n\n{result.message}",
+                f"内容未能发送到 {peer.name}。\n\n{result.message}",
                 parent=self.root,
             )
 

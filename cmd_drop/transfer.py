@@ -23,6 +23,7 @@ from .constants import (
     PROTOCOL_VERSION,
     TRANSFER_PATH,
 )
+from .folders import FolderArchiveError, build_folder_archive, extract_folder_archive
 
 
 @dataclass(frozen=True)
@@ -48,9 +49,12 @@ class TransferResult:
     saved_as: str
     size: int
     message: str
+    kind: str = "file"
+    item_count: int = 1
 
 
 ProgressCallback = Callable[[int, int], None]
+FolderPhaseCallback = Callable[[str, int, int], None]
 ReceivedCallback = Callable[[TransferResult], None]
 
 _INVALID_FILENAME_CHARS = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
@@ -178,11 +182,17 @@ class CMDropRequestHandler(BaseHTTPRequestHandler):
         except Exception:
             requested_name = ""
         filename = sanitize_filename(requested_name)
+        kind = self.headers.get("X-CMDrop-Kind", "file").strip().lower()
+        if kind not in {"file", "folder"}:
+            kind = "file"
 
         directory = self.server.state.downloads_dir
         directory.mkdir(parents=True, exist_ok=True)
-        temp_path = directory / f".cmdroppart-{uuid.uuid4().hex}"
+        suffix = ".zip" if kind == "folder" else ""
+        temp_path = directory / f".cmdroppart-{uuid.uuid4().hex}{suffix}"
         remaining = size
+        item_count = 1
+        result_size = size
         try:
             with temp_path.open("wb") as output:
                 while remaining:
@@ -195,8 +205,14 @@ class CMDropRequestHandler(BaseHTTPRequestHandler):
                 os.fsync(output.fileno())
 
             with self.server.state._save_lock:
-                destination = _available_destination(directory, filename)
-                os.replace(temp_path, destination)
+                if kind == "folder":
+                    extracted = extract_folder_archive(temp_path, directory, filename)
+                    destination = extracted.path
+                    result_size = extracted.total_size
+                    item_count = extracted.file_count
+                else:
+                    destination = _available_destination(directory, filename)
+                    os.replace(temp_path, destination)
         except Exception as exc:
             try:
                 temp_path.unlink(missing_ok=True)
@@ -212,9 +228,16 @@ class CMDropRequestHandler(BaseHTTPRequestHandler):
         result = TransferResult(
             ok=True,
             saved_as=destination.name,
-            size=size,
-            message="transfer complete",
+            size=result_size,
+            message="folder extracted" if kind == "folder" else "transfer complete",
+            kind=kind,
+            item_count=item_count,
         )
+        if kind == "folder":
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         callback = self.server.state.on_received
         if callback is not None:
             try:
@@ -302,6 +325,80 @@ def probe_node(host: str, port: int, timeout: float = 0.8) -> Peer | None:
         connection.close()
 
 
+def _upload_stream(
+    host: str,
+    port: int,
+    source_path: Path,
+    filename: str,
+    kind: str,
+    on_progress: ProgressCallback | None = None,
+    timeout: float = 20.0,
+    result_size: int | None = None,
+) -> TransferResult:
+    """Upload a file or folder archive with one streaming HTTP PUT."""
+    try:
+        upload_size = source_path.stat().st_size
+        source = source_path.open("rb")
+    except OSError as exc:
+        return TransferResult(
+            False, "", 0, f"cannot open file: {exc}", kind, 0 if kind == "folder" else 1
+        )
+
+    encoded_name = quote(filename, safe="")
+    connection = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        with source:
+            connection.putrequest("PUT", TRANSFER_PATH)
+            content_type = "application/zip" if kind == "folder" else "application/octet-stream"
+            connection.putheader("Content-Type", content_type)
+            connection.putheader("Content-Length", str(upload_size))
+            connection.putheader("X-CMDrop-Filename", encoded_name)
+            connection.putheader("X-CMDrop-Kind", kind)
+            connection.putheader("Connection", "close")
+            connection.endheaders()
+
+            sent = 0
+            if on_progress is not None:
+                on_progress(0, upload_size)
+            while True:
+                chunk = source.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                connection.send(chunk)
+                sent += len(chunk)
+                if on_progress is not None:
+                    on_progress(sent, upload_size)
+
+            response = connection.getresponse()
+            payload = _read_json_response(response)
+            if response.status == HTTPStatus.CREATED and payload.get("ok") is True:
+                returned_size = payload.get("size")
+                if returned_size is None:
+                    returned_size = result_size if result_size is not None else upload_size
+                return TransferResult(
+                    True,
+                    str(payload.get("saved_as") or filename),
+                    int(returned_size),
+                    str(payload.get("message") or "transfer complete"),
+                    str(payload.get("kind") or kind),
+                    int(payload.get("item_count") or (0 if kind == "folder" else 1)),
+                )
+            return TransferResult(
+                False,
+                "",
+                0,
+                str(payload.get("error") or f"receiver returned HTTP {response.status}"),
+                kind,
+                0 if kind == "folder" else 1,
+            )
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        return TransferResult(
+            False, "", 0, f"transfer failed: {exc}", kind, 0 if kind == "folder" else 1
+        )
+    finally:
+        connection.close()
+
+
 def send_file(
     host: str,
     port: int,
@@ -310,53 +407,49 @@ def send_file(
     timeout: float = 20.0,
 ) -> TransferResult:
     """Upload one file with a streaming HTTP PUT and return the receiver's result."""
+    return _upload_stream(
+        host,
+        port,
+        file_path,
+        file_path.name,
+        "file",
+        on_progress=on_progress,
+        timeout=timeout,
+    )
+
+
+def send_folder(
+    host: str,
+    port: int,
+    folder_path: Path,
+    on_progress: FolderPhaseCallback | None = None,
+    timeout: float = 600.0,
+) -> TransferResult:
+    """Package a folder, upload its archive, and wait for verified extraction."""
+
+    def report(phase: str, sent: int, total: int) -> None:
+        if on_progress is not None:
+            on_progress(phase, sent, total)
+
     try:
-        size = file_path.stat().st_size
-        source = file_path.open("rb")
-    except OSError as exc:
-        return TransferResult(False, "", 0, f"cannot open file: {exc}")
+        archive = build_folder_archive(
+            folder_path,
+            on_progress=lambda sent, total: report("packing", sent, total),
+        )
+    except FolderArchiveError as exc:
+        return TransferResult(False, "", 0, str(exc), "folder", 0)
 
-    filename = file_path.name
-    encoded_name = quote(filename, safe="")
-    connection = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
-        with source:
-            connection.putrequest("PUT", TRANSFER_PATH)
-            connection.putheader("Content-Type", "application/octet-stream")
-            connection.putheader("Content-Length", str(size))
-            connection.putheader("X-CMDrop-Filename", encoded_name)
-            connection.putheader("Connection", "close")
-            connection.endheaders()
-
-            sent = 0
-            if on_progress is not None:
-                on_progress(0, size)
-            while True:
-                chunk = source.read(CHUNK_SIZE)
-                if not chunk:
-                    break
-                connection.send(chunk)
-                sent += len(chunk)
-                if on_progress is not None:
-                    on_progress(sent, size)
-
-            response = connection.getresponse()
-            payload = _read_json_response(response)
-            if response.status == HTTPStatus.CREATED and payload.get("ok") is True:
-                return TransferResult(
-                    True,
-                    str(payload.get("saved_as") or filename),
-                    int(payload.get("size") or size),
-                    str(payload.get("message") or "transfer complete"),
-                )
-            return TransferResult(
-                False,
-                "",
-                0,
-                str(payload.get("error") or f"receiver returned HTTP {response.status}"),
-            )
-    except (OSError, ValueError, http.client.HTTPException) as exc:
-        return TransferResult(False, "", 0, f"transfer failed: {exc}")
+        return _upload_stream(
+            host,
+            port,
+            archive.path,
+            archive.folder_name,
+            "folder",
+            on_progress=lambda sent, total: report("uploading", sent, total),
+            timeout=timeout,
+            result_size=archive.total_size,
+        )
     finally:
-        connection.close()
+        archive.cleanup()
 
